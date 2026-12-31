@@ -229,7 +229,8 @@ def board_state(project_id: str) -> dict:
     return load_board_state(directory)
 
 
-def save_upload(project_id: str, filename: str, data: bytes) -> dict:
+def prepare_upload_target(project_id: str, filename: str) -> tuple[Path, str, str]:
+    """Reserva un destino seguro en uploads/ y devuelve (destino, ruta relativa, nombre)."""
     directory = safe_project_dir(project_id)
     raw_name = Path(filename or "upload.bin").name
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "upload.bin"
@@ -238,8 +239,13 @@ def save_upload(project_id: str, filename: str, data: bytes) -> dict:
     target_dir = directory / "uploads"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-    target.write_bytes(data)
     rel = target.relative_to(directory).as_posix()
+    return target, rel, safe_name
+
+
+def save_upload(project_id: str, filename: str, data: bytes) -> dict:
+    target, rel, safe_name = prepare_upload_target(project_id, filename)
+    target.write_bytes(data)
     return {"path": rel, "size": len(data), "name": safe_name}
 
 
