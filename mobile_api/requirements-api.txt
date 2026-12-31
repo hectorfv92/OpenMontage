@@ -1,0 +1,6 @@
+# Dependencias del servidor de la app móvil.
+# Instala primero requirements.txt del repo y luego esto:
+#   pip install -r requirements.txt -r mobile_api/requirements-api.txt
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
