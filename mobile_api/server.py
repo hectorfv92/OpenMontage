@@ -40,8 +40,17 @@ class MessageRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
 
 
-def _sse(payload: dict) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+def _sse(payload: dict, event_id: int | None = None) -> str:
+    head = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{head}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _parse_last_event_id(request: Request) -> int | None:
+    raw = request.headers.get("last-event-id") or request.query_params.get("last_event_id")
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -70,6 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "app": "openmontage-api",
             "version": __version__,
             "auth_required": settings.auth_required,
+            "max_upload_bytes": MAX_UPLOAD_BYTES,
             "llm": {
                 "provider": settings.llm_provider,
                 "model": settings.llm_model,
@@ -151,13 +161,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/projects/{project_id}/upload", dependencies=auth)
     async def upload_file(project_id: str, request: Request, filename: str = Query(min_length=1)) -> dict:
-        projects.safe_project_dir(project_id)
-        body = await request.body()
-        if not body:
+        """Guarda la subida en disco por bloques (sin cargarla entera en memoria)."""
+        target, rel, safe_name = await asyncio.to_thread(
+            projects.prepare_upload_target, project_id, filename
+        )
+        size = 0
+        try:
+            with open(target, "wb") as handle:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="file too large")
+                    handle.write(chunk)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        if size == 0:
+            target.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="empty body")
-        if len(body) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="file too large")
-        info = await asyncio.to_thread(projects.save_upload, project_id, filename, body)
+        info = {"path": rel, "size": size, "name": safe_name}
         app.state.bus.publish(project_id, {"type": "upload", **info})
         return info
 
@@ -169,8 +193,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bus: EventBus = app.state.bus
         bus.bind_loop(asyncio.get_running_loop())
 
+        after_event_id = _parse_last_event_id(request)
+
         async def stream():
-            queue = bus.subscribe(project_id)
+            queue = bus.subscribe(project_id, after_event_id)
             try:
                 yield _sse({
                     "type": "hello",
@@ -185,7 +211,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     except asyncio.TimeoutError:
                         yield _sse({"type": "heartbeat", "ts": time.time()})
                         continue
-                    yield _sse(event)
+                    yield _sse(event, event.get("event_id"))
             finally:
                 bus.unsubscribe(project_id, queue)
 
