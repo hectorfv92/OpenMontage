@@ -3,23 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 
 
 class EventBus:
-    """Fan-out de eventos a los suscriptores SSE de cada proyecto."""
+    """Fan-out de eventos a los suscriptores SSE de cada proyecto.
+
+    Cada evento recibe un id creciente por proyecto. Se guardan los últimos
+    eventos para reenviarlos cuando la app reconecta con Last-Event-ID.
+    """
+
+    REPLAY_SIZE = 200
 
     def __init__(self) -> None:
         self._subs: dict[str, set[asyncio.Queue]] = defaultdict(set)
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._seq: dict[str, int] = defaultdict(int)
+        self._history: dict[str, deque[dict]] = defaultdict(
+            lambda: deque(maxlen=self.REPLAY_SIZE)
+        )
+        self._lock = threading.Lock()
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
-    def subscribe(self, project_id: str) -> asyncio.Queue:
+    def subscribe(self, project_id: str, after_event_id: int | None = None) -> asyncio.Queue:
+        """Crea una cola y, si se pide, reenvía los eventos posteriores al id dado."""
         queue: asyncio.Queue = asyncio.Queue(maxsize=200)
-        self._subs[project_id].add(queue)
+        with self._lock:
+            self._subs[project_id].add(queue)
+            replay = [
+                event for event in self._history.get(project_id, ())
+                if after_event_id is not None and event["event_id"] > after_event_id
+            ]
+        for event in replay:
+            queue.put_nowait(event)
         return queue
 
     def unsubscribe(self, project_id: str, queue: asyncio.Queue) -> None:
@@ -32,6 +52,10 @@ class EventBus:
     def publish(self, project_id: str, event: dict) -> None:
         """Publica un evento. Seguro desde hilos y desde el bucle de eventos."""
         payload = {"project_id": project_id, "ts": time.time(), **event}
+        with self._lock:
+            self._seq[project_id] += 1
+            payload["event_id"] = self._seq[project_id]
+            self._history[project_id].append(payload)
         try:
             asyncio.get_running_loop()
             in_loop = True

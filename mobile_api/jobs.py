@@ -26,6 +26,13 @@ class JobManager:
             return dict(self._states[project_id])
         data = projects.read_json(self._state_path(project_id), None)
         if isinstance(data, dict):
+            if data.get("status") == "running" and not self.is_running(project_id):
+                # El servidor se reinició a mitad de un trabajo: no hay tarea viva.
+                data = {
+                    **data,
+                    "status": "interrupted",
+                    "message": "El servidor se reinició; pulsa Continuar para retomar.",
+                }
             return data
         return {
             "project_id": project_id,
